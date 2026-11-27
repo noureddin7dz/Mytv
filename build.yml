@@ -1,0 +1,857 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Generate project files
+        run: |
+          set -e
+          mkdir -p MyTV && cd MyTV
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "MyTV"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF_FILE
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.mytv"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.mytv"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildFeatures { compose = true }
+              composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.activity:activity-compose:1.9.0")
+              implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.material3:material3")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+              implementation("androidx.media3:media3-exoplayer:1.3.1")
+              implementation("androidx.media3:media3-exoplayer-hls:1.3.1")
+              implementation("androidx.media3:media3-ui:1.3.1")
+              implementation("io.coil-kt:coil-compose:2.6.0")
+          }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@drawable/ic_launcher"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:supportsPictureInPicture="true"
+                      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">MyTV</string>
+          </resources>
+          EOF_FILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_launcher.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#1E2A44"
+                  android:pathData="M0,0h108v108h-108z" />
+              <path
+                  android:fillColor="#4C8DFF"
+                  android:pathData="M40,30L40,78L80,54z" />
+          </vector>
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/mytv
+          cat > app/src/main/java/com/example/mytv/M3u.kt <<'EOF_FILE'
+          package com.example.mytv
+
+          import android.content.Context
+          import android.net.Uri
+          import android.provider.OpenableColumns
+          import java.io.File
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          data class Channel(val name: String, val url: String, val group: String, val logo: String = "")
+
+          data class LoadResult(val channels: List<Channel>, val warning: String?)
+
+          private val groupRegex = Regex("group-title=\"([^\"]*)\"")
+          private val logoRegex = Regex("tvg-logo=\"([^\"]*)\"")
+
+          fun parseM3u(text: String): List<Channel> {
+              val result = mutableListOf<Channel>()
+              var name: String? = null
+              var group = ""
+              var logo = ""
+              for (raw in text.lineSequence()) {
+                  val line = raw.trim().removePrefix("\uFEFF")
+                  when {
+                      line.startsWith("#EXTINF") -> {
+                          name = line.substringAfterLast(",").trim()
+                          group = groupRegex.find(line)?.groupValues?.get(1) ?: ""
+                          logo = logoRegex.find(line)?.groupValues?.get(1) ?: ""
+                      }
+                      line.isNotEmpty() && !line.startsWith("#") -> {
+                          if (name != null) {
+                              result.add(Channel(name, line, group, logo))
+                              name = null
+                          } else if (line.startsWith("http", true)) {
+                              // رابط بدون سطر EXTINF: نستعمل جزءاً من الرابط كاسم
+                              result.add(Channel(line.substringAfterLast("/").ifEmpty { line }, line, ""))
+                          }
+                      }
+                  }
+              }
+              return result
+          }
+
+          fun download(url: String): String {
+              val c = URL(url).openConnection() as HttpURLConnection
+              c.connectTimeout = 15000
+              c.readTimeout = 60000
+              c.setRequestProperty("User-Agent", "Mozilla/5.0")
+              return c.inputStream.bufferedReader().use { it.readText() }
+          }
+
+          fun playlistsDir(ctx: Context): File = File(ctx.filesDir, "playlists").apply { mkdirs() }
+
+          fun importedFiles(ctx: Context): List<File> =
+              playlistsDir(ctx).listFiles()?.sortedBy { it.name } ?: emptyList()
+
+          /** يقرأ ملف M3U من الجهاز، يحلله، يحفظه داخل التطبيق، ويرجع عدد القنوات. */
+          fun importM3u(ctx: Context, uri: Uri): Int {
+              val text = ctx.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                  ?: throw Exception("تعذر فتح الملف")
+              val count = parseM3u(text).size
+              if (count == 0) throw Exception("الملف لا يحتوي على قنوات صالحة")
+
+              var name = ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                  val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                  if (i >= 0 && c.moveToFirst()) c.getString(i) else null
+              } ?: "playlist_${System.currentTimeMillis()}.m3u"
+              name = name.replace("/", "_")
+
+              File(playlistsDir(ctx), name).writeText(text)
+              return count
+          }
+
+          /** يضيف قناة واحدة يدوياً (تُحفظ في الملف manual.m3u). */
+          fun addManualChannel(ctx: Context, name: String, url: String, group: String, logo: String) {
+              fun clean(s: String) = s.replace("\"", "'").replace("\n", " ").replace("\r", " ").trim()
+              val f = File(playlistsDir(ctx), "manual.m3u")
+              val sb = StringBuilder()
+              if (!f.exists()) sb.append("#EXTM3U\n")
+              sb.append("#EXTINF:-1")
+              if (group.isNotBlank()) sb.append(" group-title=\"${clean(group)}\"")
+              if (logo.isNotBlank()) sb.append(" tvg-logo=\"${clean(logo)}\"")
+              sb.append(",${clean(name).replace(",", " ")}\n${url.trim()}\n")
+              f.appendText(sb.toString())
+          }
+
+          /** يدمج قائمة الرابط + الملفات المستوردة + حسابات Xtream، ويحذف المكرر. */
+          fun loadAll(ctx: Context, url: String): LoadResult {
+              val all = mutableListOf<Channel>()
+              val warnings = mutableListOf<String>()
+
+              if (url.isNotBlank()) {
+                  try {
+                      all += parseM3u(download(url))
+                  } catch (e: Exception) {
+                      warnings += "تعذر تحميل الرابط: ${e.message}"
+                  }
+              }
+              for (f in importedFiles(ctx)) {
+                  try {
+                      all += parseM3u(f.readText())
+                  } catch (_: Exception) {
+                  }
+              }
+              for (a in loadAccounts(ctx)) {
+                  try {
+                      all += fetchXtream(a)
+                  } catch (e: Exception) {
+                      warnings += "تعذر تحميل حساب Xtream (${a.user})"
+                  }
+              }
+              return LoadResult(all.distinctBy { it.url }, warnings.joinToString("\n").ifEmpty { null })
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/mytv
+          cat > app/src/main/java/com/example/mytv/Xtream.kt <<'EOF_FILE'
+          package com.example.mytv
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.URLEncoder
+
+          data class XtreamAccount(val server: String, val user: String, val pass: String)
+
+          fun loadAccounts(ctx: Context): List<XtreamAccount> {
+              val prefs = ctx.getSharedPreferences("mytv", Context.MODE_PRIVATE)
+              return try {
+                  val arr = JSONArray(prefs.getString("xtream", "[]"))
+                  (0 until arr.length()).map {
+                      val o = arr.getJSONObject(it)
+                      XtreamAccount(o.getString("server"), o.getString("user"), o.getString("pass"))
+                  }
+              } catch (_: Exception) {
+                  emptyList()
+              }
+          }
+
+          fun saveAccounts(ctx: Context, list: List<XtreamAccount>) {
+              val arr = JSONArray()
+              list.forEach {
+                  arr.put(JSONObject().put("server", it.server).put("user", it.user).put("pass", it.pass))
+              }
+              ctx.getSharedPreferences("mytv", Context.MODE_PRIVATE).edit().putString("xtream", arr.toString()).apply()
+          }
+
+          private fun clean(s: String): String = if (s == "null") "" else s
+
+          /** يجلب قنوات البث المباشر من خادم Xtream Codes عبر player_api.php */
+          fun fetchXtream(a: XtreamAccount): List<Channel> {
+              var base = a.server.trim().trimEnd('/')
+              if (!base.contains("://")) base = "http://$base"
+              val api = "$base/player_api.php?username=${URLEncoder.encode(a.user, "UTF-8")}" +
+                  "&password=${URLEncoder.encode(a.pass, "UTF-8")}"
+
+              val cats = HashMap<String, String>()
+              try {
+                  val ca = JSONArray(download("$api&action=get_live_categories"))
+                  for (i in 0 until ca.length()) {
+                      val o = ca.getJSONObject(i)
+                      cats[o.optString("category_id")] = clean(o.optString("category_name"))
+                  }
+              } catch (_: Exception) {
+              }
+
+              val sa = JSONArray(download("$api&action=get_live_streams"))
+              val out = ArrayList<Channel>(sa.length())
+              for (i in 0 until sa.length()) {
+                  val o = sa.getJSONObject(i)
+                  val id = o.optString("stream_id")
+                  if (id.isEmpty()) continue
+                  out.add(
+                      Channel(
+                          name = clean(o.optString("name")).ifEmpty { "قناة $id" },
+                          url = "$base/live/${a.user}/${a.pass}/$id.m3u8",
+                          group = cats[o.optString("category_id")] ?: "",
+                          logo = clean(o.optString("stream_icon"))
+                      )
+                  )
+              }
+              return out
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/mytv
+          cat > app/src/main/java/com/example/mytv/MainActivity.kt <<'EOF_FILE'
+          package com.example.mytv
+
+          import android.app.PictureInPictureParams
+          import android.content.Context
+          import android.content.pm.ActivityInfo
+          import android.os.Build
+          import android.os.Bundle
+          import android.util.Rational
+          import android.widget.Toast
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.BackHandler
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.LazyRow
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.CircleShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.layout.ContentScale
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.input.PasswordVisualTransformation
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.viewinterop.AndroidView
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
+          import androidx.core.view.WindowInsetsControllerCompat
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.PlaybackException
+          import androidx.media3.common.Player
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.ui.PlayerView
+          import coil.compose.AsyncImage
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+
+          const val DEFAULT_URL = "https://iptv-org.github.io/iptv/languages/ara.m3u"
+
+          val PALETTE: List<Int> = listOf(0xFF4C8DFF, 0xFFFF5252, 0xFF4CAF50, 0xFFFF9800, 0xFFAB47BC).map { it.toInt() }
+
+          class MainActivity : ComponentActivity() {
+              lateinit var player: ExoPlayer
+              private val inPip = mutableStateOf(false)
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  player = ExoPlayer.Builder(this).build()
+                  val prefs = getSharedPreferences("mytv", Context.MODE_PRIVATE)
+
+                  addOnPictureInPictureModeChangedListener { inPip.value = it.isInPictureInPictureMode }
+
+                  setContent {
+                      var accent by remember { mutableIntStateOf(prefs.getInt("accent", PALETTE[0])) }
+                      var dark by remember { mutableStateOf(prefs.getBoolean("dark", true)) }
+                      val scheme = if (dark) darkColorScheme(primary = Color(accent)) else lightColorScheme(primary = Color(accent))
+
+                      MaterialTheme(colorScheme = scheme) {
+                          Surface(Modifier.fillMaxSize()) {
+                              App(
+                                  player = player,
+                                  inPip = inPip.value,
+                                  onPip = { enterPip() },
+                                  accent = accent,
+                                  onAccent = { accent = it; prefs.edit().putInt("accent", it).apply() },
+                                  dark = dark,
+                                  onDark = { dark = it; prefs.edit().putBoolean("dark", it).apply() }
+                              )
+                          }
+                      }
+                  }
+              }
+
+              fun enterPip() {
+                  if (Build.VERSION.SDK_INT >= 26 && player.mediaItemCount > 0) {
+                      enterPictureInPictureMode(
+                          PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()
+                      )
+                  } else {
+                      Toast.makeText(this, "شغّل قناة أولاً (PiP يحتاج أندرويد 8 أو أحدث)", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              override fun onUserLeaveHint() {
+                  super.onUserLeaveHint()
+                  if (Build.VERSION.SDK_INT >= 26 && player.isPlaying) enterPip()
+              }
+
+              override fun onDestroy() {
+                  player.release()
+                  super.onDestroy()
+              }
+          }
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          fun App(
+              player: ExoPlayer,
+              inPip: Boolean,
+              onPip: () -> Unit,
+              accent: Int,
+              onAccent: (Int) -> Unit,
+              dark: Boolean,
+              onDark: (Boolean) -> Unit
+          ) {
+              val ctx = LocalContext.current
+              val activity = ctx as ComponentActivity
+              val prefs = remember { ctx.getSharedPreferences("mytv", Context.MODE_PRIVATE) }
+
+              var playlistUrl by remember { mutableStateOf(prefs.getString("url", DEFAULT_URL) ?: DEFAULT_URL) }
+              var reloadKey by remember { mutableIntStateOf(0) }
+              var channels by remember { mutableStateOf<List<Channel>>(emptyList()) }
+              var loading by remember { mutableStateOf(false) }
+              var warning by remember { mutableStateOf<String?>(null) }
+              var query by remember { mutableStateOf("") }
+              var current by remember { mutableStateOf<Channel?>(null) }
+              var showSettings by remember { mutableStateOf(false) }
+              var fullscreen by remember { mutableStateOf(false) }
+              var playError by remember { mutableStateOf<String?>(null) }
+              var sel by remember { mutableStateOf("all") }
+              var showAdd by remember { mutableStateOf(false) }
+              var showXtream by remember { mutableStateOf(false) }
+              var menuOpen by remember { mutableStateOf(false) }
+              var toDelete by remember { mutableStateOf<Channel?>(null) }
+              var accounts by remember { mutableStateOf(loadAccounts(ctx)) }
+              var hidden by remember { mutableStateOf(prefs.getStringSet("hidden", emptySet())?.toSet() ?: emptySet()) }
+              val scope = rememberCoroutineScope()
+              var favorites by remember { mutableStateOf(prefs.getStringSet("fav", emptySet())?.toSet() ?: emptySet()) }
+
+              fun toggleFav(url: String) {
+                  favorites = if (url in favorites) favorites - url else favorites + url
+                  prefs.edit().putStringSet("fav", favorites.toSet()).apply()
+              }
+
+              fun saveHidden(h: Set<String>) {
+                  hidden = h
+                  prefs.edit().putStringSet("hidden", h.toSet()).apply()
+              }
+
+              fun deleteChannel(ch: Channel) {
+                  saveHidden(hidden + ch.url)
+                  if (current?.url == ch.url) {
+                      player.stop()
+                      player.clearMediaItems()
+                      current = null
+                      fullscreen = false
+                  }
+                  Toast.makeText(ctx, "تم حذف القناة", Toast.LENGTH_SHORT).show()
+              }
+
+              fun play(ch: Channel) {
+                  current = ch
+                  playError = null
+                  player.setMediaItem(MediaItem.fromUri(ch.url))
+                  player.prepare()
+                  player.playWhenReady = true
+              }
+
+              DisposableEffect(player) {
+                  val l = object : Player.Listener {
+                      override fun onPlayerError(error: PlaybackException) {
+                          playError = "تعذر تشغيل هذه القناة، جرّب غيرها"
+                      }
+                  }
+                  player.addListener(l)
+                  onDispose { player.removeListener(l) }
+              }
+
+              LaunchedEffect(fullscreen) {
+                  val c = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+                  if (fullscreen) {
+                      activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                      c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                      c.hide(WindowInsetsCompat.Type.systemBars())
+                  } else {
+                      activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                      c.show(WindowInsetsCompat.Type.systemBars())
+                  }
+              }
+
+              BackHandler(enabled = fullscreen) { fullscreen = false }
+
+              val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+                  if (uris.isEmpty()) return@rememberLauncherForActivityResult
+                  var added = 0
+                  for (uri in uris) {
+                      try {
+                          added += importM3u(ctx, uri)
+                      } catch (e: Exception) {
+                          Toast.makeText(ctx, e.message ?: "فشل الاستيراد", Toast.LENGTH_LONG).show()
+                      }
+                  }
+                  if (added > 0) Toast.makeText(ctx, "تم تحليل الملفات: $added قناة", Toast.LENGTH_LONG).show()
+                  reloadKey++
+              }
+
+              LaunchedEffect(playlistUrl, reloadKey) {
+                  loading = true
+                  val r = withContext(Dispatchers.IO) { loadAll(ctx, playlistUrl) }
+                  channels = r.channels
+                  warning = r.warning
+                  loading = false
+              }
+
+              val visible = remember(channels, hidden) { channels.filter { it.url !in hidden } }
+
+              val groups = remember(visible) {
+                  visible.map { it.group }.filter { it.isNotBlank() }.distinct().sorted()
+              }
+
+              val filtered = remember(visible, query, sel, favorites) {
+                  val base = when {
+                      sel == "fav" -> visible.filter { it.url in favorites }
+                      sel.startsWith("g:") -> visible.filter { it.group == sel.removePrefix("g:") }
+                      else -> visible
+                  }
+                  if (query.isBlank()) base
+                  else base.filter { it.name.contains(query, true) || it.group.contains(query, true) }
+              }
+
+              when {
+                  inPip -> VideoView(player, false, {}, Modifier.fillMaxSize())
+
+                  fullscreen && current != null -> VideoView(
+                      player, true, { fullscreen = it },
+                      Modifier.fillMaxSize().background(Color.Black)
+                  )
+
+                  else -> Column(Modifier.fillMaxSize()) {
+                      TopAppBar(
+                          title = { Text("MyTV (${visible.size})") },
+                          actions = {
+                              Box {
+                                  TextButton(onClick = { menuOpen = true }) { Text("القائمة ⋮") }
+                                  DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                      DropdownMenuItem(text = { Text("إضافة قناة") }, onClick = { menuOpen = false; showAdd = true })
+                                      DropdownMenuItem(text = { Text("استيراد ملف M3U") }, onClick = { menuOpen = false; picker.launch(arrayOf("*/*")) })
+                                      DropdownMenuItem(text = { Text("إضافة حساب Xtream") }, onClick = { menuOpen = false; showXtream = true })
+                                      DropdownMenuItem(text = { Text("الإعدادات") }, onClick = { menuOpen = false; showSettings = true })
+                                  }
+                              }
+                          }
+                      )
+
+                      current?.let { ch ->
+                          VideoView(player, true, { fullscreen = it }, Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+                          Row(
+                              Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                              verticalAlignment = Alignment.CenterVertically
+                          ) {
+                              Text(ch.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                              TextButton(onClick = { toggleFav(ch.url) }) {
+                                  Text(if (ch.url in favorites) "★ مفضلة" else "☆ مفضلة")
+                              }
+                              TextButton(onClick = onPip) { Text("PiP") }
+                          }
+                          playError?.let {
+                              Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error)
+                          }
+                      }
+
+                      OutlinedTextField(
+                          value = query,
+                          onValueChange = { query = it },
+                          label = { Text("بحث عن قناة") },
+                          singleLine = true,
+                          modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+                      )
+
+                      LazyRow(
+                          contentPadding = PaddingValues(horizontal = 12.dp),
+                          horizontalArrangement = Arrangement.spacedBy(8.dp)
+                      ) {
+                          item { FilterChip(selected = sel == "all", onClick = { sel = "all" }, label = { Text("الكل") }) }
+                          item { FilterChip(selected = sel == "fav", onClick = { sel = "fav" }, label = { Text("★ المفضلة") }) }
+                          items(groups) { g ->
+                              FilterChip(selected = sel == "g:$g", onClick = { sel = "g:$g" }, label = { Text(g) })
+                          }
+                      }
+
+                      warning?.let {
+                          Text(it, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.error)
+                      }
+
+                      when {
+                          loading -> Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
+                          visible.isEmpty() -> Box(Modifier.fillMaxSize(), Alignment.Center) {
+                              Text("لا توجد قنوات. أضف قناة أو استورد M3U أو أضف حساب Xtream من القائمة.")
+                          }
+                          filtered.isEmpty() -> Box(Modifier.fillMaxSize(), Alignment.Center) { Text("لا نتائج") }
+                          else -> LazyColumn(Modifier.fillMaxSize()) {
+                              items(filtered) { ch ->
+                                  ListItem(
+                                      leadingContent = {
+                                          if (ch.logo.isNotBlank()) {
+                                              AsyncImage(
+                                                  model = ch.logo,
+                                                  contentDescription = null,
+                                                  contentScale = ContentScale.Fit,
+                                                  modifier = Modifier.size(44.dp)
+                                              )
+                                          } else {
+                                              Box(
+                                                  Modifier.size(44.dp)
+                                                      .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.25f), CircleShape),
+                                                  Alignment.Center
+                                              ) { Text(ch.name.take(1)) }
+                                          }
+                                      },
+                                      headlineContent = { Text(ch.name) },
+                                      supportingContent = { if (ch.group.isNotEmpty()) Text(ch.group) },
+                                      trailingContent = {
+                                          Row(verticalAlignment = Alignment.CenterVertically) {
+                                              TextButton(onClick = { toggleFav(ch.url) }) {
+                                                  Text(if (ch.url in favorites) "★" else "☆")
+                                              }
+                                              TextButton(onClick = { toDelete = ch }) { Text("🗑") }
+                                          }
+                                      },
+                                      modifier = Modifier.clickable { play(ch) }
+                                  )
+                                  HorizontalDivider()
+                              }
+                          }
+                      }
+                  }
+              }
+
+              if (showSettings && !inPip) {
+                  var text by remember { mutableStateOf(playlistUrl) }
+                  var files by remember { mutableStateOf(importedFiles(ctx)) }
+                  AlertDialog(
+                      onDismissRequest = { showSettings = false },
+                      title = { Text("الإعدادات") },
+                      text = {
+                          Column(Modifier.verticalScroll(rememberScrollState())) {
+                              OutlinedTextField(
+                                  value = text,
+                                  onValueChange = { text = it },
+                                  label = { Text("رابط M3U (اتركه فارغاً لاستعمال ملفاتك فقط)") },
+                                  modifier = Modifier.fillMaxWidth()
+                              )
+                              Spacer(Modifier.height(12.dp))
+                              Text("الملفات المستوردة:", style = MaterialTheme.typography.titleSmall)
+                              if (files.isEmpty()) Text("لا يوجد")
+                              files.forEach { f ->
+                                  Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                      Text(f.name, Modifier.weight(1f))
+                                      TextButton(onClick = {
+                                          f.delete()
+                                          files = importedFiles(ctx)
+                                          reloadKey++
+                                      }) { Text("حذف") }
+                                  }
+                              }
+                              Spacer(Modifier.height(12.dp))
+                              Text("حسابات Xtream:", style = MaterialTheme.typography.titleSmall)
+                              if (accounts.isEmpty()) Text("لا يوجد")
+                              accounts.forEach { a ->
+                                  Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                      Text("${a.user}@${a.server}", Modifier.weight(1f))
+                                      TextButton(onClick = {
+                                          accounts = accounts - a
+                                          saveAccounts(ctx, accounts)
+                                          reloadKey++
+                                      }) { Text("حذف") }
+                                  }
+                              }
+                              Spacer(Modifier.height(12.dp))
+                              TextButton(
+                                  enabled = hidden.isNotEmpty(),
+                                  onClick = { saveHidden(emptySet()) }
+                              ) { Text("استعادة القنوات المحذوفة (${hidden.size})") }
+                              Spacer(Modifier.height(12.dp))
+                              Text("لون التطبيق:", style = MaterialTheme.typography.titleSmall)
+                              Spacer(Modifier.height(6.dp))
+                              Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                  PALETTE.forEach { c ->
+                                      Box(
+                                          Modifier.size(if (c == accent) 40.dp else 32.dp)
+                                              .background(Color(c), CircleShape)
+                                              .clickable { onAccent(c) }
+                                      )
+                                  }
+                              }
+                              Spacer(Modifier.height(12.dp))
+                              Row(verticalAlignment = Alignment.CenterVertically) {
+                                  Text("الوضع الداكن", Modifier.weight(1f))
+                                  Switch(checked = dark, onCheckedChange = onDark)
+                              }
+                          }
+                      },
+                      confirmButton = {
+                          TextButton(onClick = {
+                              val u = text.trim()
+                              prefs.edit().putString("url", u).apply()
+                              playlistUrl = u
+                              showSettings = false
+                          }) { Text("حفظ") }
+                      },
+                      dismissButton = {
+                          TextButton(onClick = { text = DEFAULT_URL }) { Text("الافتراضي") }
+                      }
+                  )
+              }
+
+              toDelete?.let { ch ->
+                  AlertDialog(
+                      onDismissRequest = { toDelete = null },
+                      title = { Text("حذف القناة") },
+                      text = { Text("حذف «${ch.name}» من القائمة؟ يمكنك استعادتها من الإعدادات.") },
+                      confirmButton = { TextButton(onClick = { deleteChannel(ch); toDelete = null }) { Text("حذف") } },
+                      dismissButton = { TextButton(onClick = { toDelete = null }) { Text("إلغاء") } }
+                  )
+              }
+
+              if (showAdd && !inPip) {
+                  var n by remember { mutableStateOf("") }
+                  var u by remember { mutableStateOf("") }
+                  var g by remember { mutableStateOf("") }
+                  var lg by remember { mutableStateOf("") }
+                  AlertDialog(
+                      onDismissRequest = { showAdd = false },
+                      title = { Text("إضافة قناة") },
+                      text = {
+                          Column(Modifier.verticalScroll(rememberScrollState())) {
+                              OutlinedTextField(n, { n = it }, label = { Text("اسم القناة") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                              OutlinedTextField(u, { u = it }, label = { Text("رابط البث") }, modifier = Modifier.fillMaxWidth())
+                              OutlinedTextField(g, { g = it }, label = { Text("المجموعة (اختياري)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                              OutlinedTextField(lg, { lg = it }, label = { Text("رابط الشعار (اختياري)") }, modifier = Modifier.fillMaxWidth())
+                          }
+                      },
+                      confirmButton = {
+                          TextButton(
+                              enabled = n.isNotBlank() && u.isNotBlank(),
+                              onClick = {
+                                  addManualChannel(ctx, n, u, g, lg)
+                                  saveHidden(hidden - u.trim())
+                                  reloadKey++
+                                  showAdd = false
+                                  Toast.makeText(ctx, "تمت إضافة القناة", Toast.LENGTH_SHORT).show()
+                              }
+                          ) { Text("إضافة") }
+                      },
+                      dismissButton = { TextButton(onClick = { showAdd = false }) { Text("إلغاء") } }
+                  )
+              }
+
+              if (showXtream && !inPip) {
+                  var srv by remember { mutableStateOf("") }
+                  var usr by remember { mutableStateOf("") }
+                  var pwd by remember { mutableStateOf("") }
+                  var busy by remember { mutableStateOf(false) }
+                  AlertDialog(
+                      onDismissRequest = { if (!busy) showXtream = false },
+                      title = { Text("إضافة حساب Xtream") },
+                      text = {
+                          Column(Modifier.verticalScroll(rememberScrollState())) {
+                              OutlinedTextField(srv, { srv = it }, label = { Text("عنوان الخادم (مثال: http://example.com:8080)") }, modifier = Modifier.fillMaxWidth())
+                              OutlinedTextField(usr, { usr = it }, label = { Text("اسم المستخدم") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                              OutlinedTextField(
+                                  pwd, { pwd = it }, label = { Text("كلمة المرور") }, singleLine = true,
+                                  visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth()
+                              )
+                              if (busy) {
+                                  Spacer(Modifier.height(8.dp))
+                                  Text("جارٍ التحقق وتحميل القنوات...")
+                              }
+                          }
+                      },
+                      confirmButton = {
+                          TextButton(
+                              enabled = !busy && srv.isNotBlank() && usr.isNotBlank() && pwd.isNotBlank(),
+                              onClick = {
+                                  busy = true
+                                  val acc = XtreamAccount(srv.trim(), usr.trim(), pwd.trim())
+                                  scope.launch {
+                                      val res = withContext(Dispatchers.IO) { runCatching { fetchXtream(acc).size } }
+                                      busy = false
+                                      val n = res.getOrNull()
+                                      if (n == null) {
+                                          Toast.makeText(ctx, "فشل الاتصال: تحقق من العنوان والبيانات", Toast.LENGTH_LONG).show()
+                                      } else if (n == 0) {
+                                          Toast.makeText(ctx, "لا توجد قنوات في هذا الحساب", Toast.LENGTH_LONG).show()
+                                      } else {
+                                          accounts = accounts + acc
+                                          saveAccounts(ctx, accounts)
+                                          reloadKey++
+                                          showXtream = false
+                                          Toast.makeText(ctx, "تمت إضافة $n قناة", Toast.LENGTH_LONG).show()
+                                      }
+                                  }
+                              }
+                          ) { Text("إضافة") }
+                      },
+                      dismissButton = { TextButton(enabled = !busy, onClick = { showXtream = false }) { Text("إلغاء") } }
+                  )
+              }
+          }
+
+          @Composable
+          fun VideoView(
+              player: ExoPlayer,
+              controller: Boolean,
+              onFullscreen: (Boolean) -> Unit,
+              modifier: Modifier = Modifier
+          ) {
+              AndroidView(
+                  factory = { c -> PlayerView(c).apply { this.player = player } },
+                  update = { v ->
+                      v.useController = controller
+                      v.setFullscreenButtonClickListener { fs -> onFullscreen(fs) }
+                  },
+                  modifier = modifier
+              )
+          }
+          EOF_FILE
+      - name: Build debug APK
+        working-directory: MyTV
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyTV-debug-apk
+          path: MyTV/app/build/outputs/apk/debug/*.apk
